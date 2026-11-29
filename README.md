@@ -131,4 +131,4 @@ GitHub: [23a-max](https://github.com/23a-max)
 
 ## 📄 License
 
-This project is currently published without a specified open-source license.
+
