@@ -1,7 +1,14 @@
 
 import streamlit as st
-import re
-from document_utils import extract_text, split_text
+import hashlib
+
+from document_utils import (
+    extract_text,
+    split_text,
+    create_embeddings,
+    semantic_search
+)
+
 from chatbot import (
     get_ai_response_stream,
     get_available_models
@@ -17,7 +24,10 @@ from db import (
     delete_chat
 )
 
-# ================ PAGE CONFIG ================
+
+# ==================================================
+# PAGE CONFIGURATION
+# ==================================================
 
 st.set_page_config(
     page_title="Anatrix-AI",
@@ -26,15 +36,20 @@ st.set_page_config(
 )
 
 
-# ================ DATABASE ================
+# ==================================================
+# DATABASE INITIALIZATION
+# ==================================================
 
 init_db()
 
 
-# ================ SESSION STATE ================
+# ==================================================
+# SESSION STATE
+# ==================================================
 
 if "active_chat_id" not in st.session_state:
     st.session_state.active_chat_id = create_chat()
+
 if "documents" not in st.session_state:
     st.session_state.documents = {}
 
@@ -42,7 +57,9 @@ if "document_upload_version" not in st.session_state:
     st.session_state.document_upload_version = {}
 
 
-# ================ CUSTOM CSS ================
+# ==================================================
+# CUSTOM CSS
+# ==================================================
 
 st.markdown("""
 <style>
@@ -97,39 +114,45 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 
-# ================ SIDEBAR ================
-
-
-# ================ SIDEBAR ================
+# ==================================================
+# SIDEBAR
+# ==================================================
 
 with st.sidebar:
 
     st.title("🤖 Anatrix-AI")
     st.caption("Your personal AI assistant")
-    st.caption("Anatrix-AI v5.0")
+    st.caption("Anatrix-AI v6.0")
 
     st.divider()
 
-    # Retrieve available Groq models
+    # ----------------------------------------------
+    # AI MODEL SELECTOR
+    # ----------------------------------------------
+
     available_models = get_available_models()
 
-    # Initialize model selection
-    if "selected_model" not in st.session_state:
-        st.session_state.selected_model = (
-            "openai/gpt-oss-20b"
-            if "openai/gpt-oss-20b" in available_models
-            else available_models[0]
-        )
-
-    # Model selector
     st.markdown("### 🧠 AI Model")
+
+    if not available_models:
+        st.error("No Groq models are available.")
+        st.stop()
+
+    default_model = (
+        "openai/gpt-oss-20b"
+        if "openai/gpt-oss-20b" in available_models
+        else available_models[0]
+    )
+
+    if (
+        "selected_model" not in st.session_state
+        or st.session_state.selected_model not in available_models
+    ):
+        st.session_state.selected_model = default_model
 
     selected_model = st.selectbox(
         "Choose your AI model",
         options=available_models,
-        index=available_models.index(
-            st.session_state.selected_model
-        ),
         key="selected_model"
     )
 
@@ -137,7 +160,10 @@ with st.sidebar:
 
     st.divider()
 
-    # Document upload section
+    # ----------------------------------------------
+    # DOCUMENT UPLOAD
+    # ----------------------------------------------
+
     st.markdown("### 📄 Document Q&A")
 
     active_id = st.session_state.active_chat_id
@@ -153,37 +179,69 @@ with st.sidebar:
     )
 
     if uploaded_file is not None:
+
+        file_bytes = uploaded_file.getvalue()
+
+        content_hash = hashlib.sha256(
+            file_bytes
+        ).hexdigest()
+
         current_document = st.session_state.documents.get(active_id)
 
+        # Process a new or changed document
         if (
             current_document is None
-            or current_document["filename"] != uploaded_file.name
+            or current_document.get("content_hash") != content_hash
         ):
+
             try:
-                with st.spinner("Processing document..."):
+
+                with st.spinner("Extracting document text..."):
+
                     document_text = extract_text(uploaded_file)
 
-                    if not document_text.strip():
-                        st.warning(
-                            "No readable text found. "
-                            "This may be a scanned PDF."
-                        )
+                if not document_text.strip():
+
+                    st.warning(
+                        "No readable text found. "
+                        "This may be a scanned PDF."
+                    )
+
+                else:
+
+                    chunks = split_text(document_text)
+
+                    if not chunks:
+                        st.warning("No text chunks were generated.")
+
                     else:
-                        chunks = split_text(document_text)
+
+                        with st.spinner(
+                            "Generating document embeddings..."
+                        ):
+
+                            embeddings = create_embeddings(chunks)
 
                         st.session_state.documents[active_id] = {
                             "filename": uploaded_file.name,
-                            "chunks": chunks
+                            "content_hash": content_hash,
+                            "chunks": chunks,
+                            "embeddings": embeddings
                         }
 
-                        st.success("Document processed successfully!")
+                        st.success(
+                            "Document processed successfully!"
+                        )
 
             except Exception as error:
-                st.error(f"Document error: {error}")
 
+                st.error(f"Document processing error: {error}")
+
+    # Display active document
     current_document = st.session_state.documents.get(active_id)
 
     if current_document:
+
         st.success(
             f"📎 {current_document['filename']}"
         )
@@ -197,6 +255,7 @@ with st.sidebar:
             use_container_width=True,
             key=f"remove_document_{active_id}"
         ):
+
             st.session_state.documents.pop(active_id, None)
 
             st.session_state.document_upload_version[active_id] = (
@@ -205,17 +264,25 @@ with st.sidebar:
 
             st.rerun()
 
-
     st.divider()
-    # Create new conversation
+
+    # ----------------------------------------------
+    # NEW CHAT
+    # ----------------------------------------------
+
     if st.button(
         "＋ New Chat",
         use_container_width=True
     ):
+
         st.session_state.active_chat_id = create_chat()
         st.rerun()
 
     st.divider()
+
+    # ----------------------------------------------
+    # CONVERSATION MANAGEMENT
+    # ----------------------------------------------
 
     st.markdown("### Recent Conversations")
 
@@ -236,7 +303,6 @@ with st.sidebar:
             chat_id == st.session_state.active_chat_id
         )
 
-        # Select conversation
         label = f"{'● ' if active else ''}{display_title}"
 
         if st.button(
@@ -244,10 +310,10 @@ with st.sidebar:
             key=f"chat_{chat_id}",
             use_container_width=True
         ):
+
             st.session_state.active_chat_id = chat_id
             st.rerun()
 
-        # Conversation management
         with st.expander(
             f"Manage: {display_title}",
             expanded=False
@@ -269,6 +335,7 @@ with st.sidebar:
                 new_title = new_title.strip()
 
                 if new_title:
+
                     update_chat_title(
                         chat_id,
                         new_title[:100]
@@ -278,6 +345,7 @@ with st.sidebar:
                     st.rerun()
 
                 else:
+
                     st.warning("Enter a valid name.")
 
             st.divider()
@@ -297,20 +365,25 @@ with st.sidebar:
 
                 delete_chat(chat_id)
 
-                # If the active conversation was deleted,
-                # select another conversation.
+                # Remove its session document too
+                st.session_state.documents.pop(chat_id, None)
+                st.session_state.document_upload_version.pop(
+                    chat_id, None
+                )
+
                 if chat_id == st.session_state.active_chat_id:
 
                     remaining_chats = get_chats()
 
                     if remaining_chats:
+
                         st.session_state.active_chat_id = (
                             remaining_chats[0]["id"]
                         )
+
                     else:
-                        st.session_state.active_chat_id = (
-                            create_chat()
-                        )
+
+                        st.session_state.active_chat_id = create_chat()
 
                 st.rerun()
 
@@ -318,67 +391,23 @@ with st.sidebar:
 
     st.caption("AI Engine: Groq")
     st.caption("Database: SQLite")
+    st.caption("Retrieval: Semantic Search")
     st.caption("Streaming: Enabled")
-    st.caption("Anatrix-AI v4.0")
-
-# ================ DOCUMENT RETRIEVAL ================
-
-def get_relevant_chunks(question, chunks, top_k=3):
-    """
-    Find document chunks most relevant to the user's question.
-    """
-
-    question_words = set(
-        re.findall(r"\b\w+\b", question.lower())
-    )
-
-    stop_words = {
-        "what", "when", "where", "which", "who",
-        "why", "how", "the", "is", "are", "was",
-        "were", "a", "an", "and", "or", "of",
-        "in", "on", "to", "for", "with", "this",
-        "that", "explain", "tell", "me", "about"
-    }
-
-    question_words -= stop_words
-
-    if not question_words:
-        return chunks[:top_k]
-
-    scored_chunks = []
-
-    for index, chunk in enumerate(chunks):
-        chunk_words = set(
-            re.findall(r"\b\w+\b", chunk.lower())
-        )
-
-        score = len(question_words.intersection(chunk_words))
-
-        scored_chunks.append((score, index, chunk))
-
-    scored_chunks.sort(
-        key=lambda item: item[0],
-        reverse=True
-    )
-
-    relevant = [
-        item[2]
-        for item in scored_chunks[:top_k]
-        if item[0] > 0
-    ]
-
-    return relevant if relevant else chunks[:top_k]
+    st.caption("Anatrix-AI v6.0")
 
 
-
-# ================ ACTIVE CONVERSATION ================
+# ==================================================
+# ACTIVE CONVERSATION
+# ==================================================
 
 active_chat_id = st.session_state.active_chat_id
 
 messages = get_messages(active_chat_id)
 
 
-# ================ HEADER ================
+# ==================================================
+# HEADER
+# ==================================================
 
 st.markdown(
     '<div class="main-title">Anatrix-AI</div>',
@@ -393,7 +422,9 @@ st.markdown(
 )
 
 
-# ================ WELCOME SCREEN ================
+# ==================================================
+# WELCOME SCREEN
+# ==================================================
 
 if not messages:
 
@@ -402,38 +433,48 @@ if not messages:
     col1, col2 = st.columns(2)
 
     with col1:
+
         st.info(
             "💻 **Programming**\n\n"
             "Learn Python, Java and DSA."
         )
 
     with col2:
+
         st.info(
             "🧠 **AI & Technology**\n\n"
             "Explore AI and machine learning."
         )
 
 
-# ================ DISPLAY HISTORY ================
+# ==================================================
+# DISPLAY CHAT HISTORY
+# ==================================================
 
 for message in messages:
 
     with st.chat_message(message["role"]):
+
         st.markdown(message["content"])
 
 
-# ================ CHAT INPUT ================
+# ==================================================
+# CHAT INPUT AND PROCESSING
+# ==================================================
 
 if prompt := st.chat_input("Message Anatrix-AI..."):
 
-    # Save user message
+    # ----------------------------------------------
+    # SAVE USER MESSAGE
+    # ----------------------------------------------
+
     add_message(
         active_chat_id,
         "user",
         prompt
     )
 
-    # Set conversation title
+    # Set conversation title for new chats
     if not messages:
 
         title = prompt.strip().replace("\n", " ")
@@ -448,9 +489,13 @@ if prompt := st.chat_input("Message Anatrix-AI..."):
 
     # Display user message
     with st.chat_message("user"):
+
         st.markdown(prompt)
 
-    # Prepare previous messages
+    # ----------------------------------------------
+    # PREPARE CHAT HISTORY
+    # ----------------------------------------------
+
     history = [
         {
             "role": message["role"],
@@ -459,9 +504,10 @@ if prompt := st.chat_input("Message Anatrix-AI..."):
         for message in messages
     ]
 
-    # Stream AI response
-    
-    # Prepare document context
+    # ----------------------------------------------
+    # SEMANTIC DOCUMENT RETRIEVAL
+    # ----------------------------------------------
+
     ai_prompt = prompt
 
     current_document = st.session_state.documents.get(
@@ -470,17 +516,28 @@ if prompt := st.chat_input("Message Anatrix-AI..."):
 
     if current_document:
 
-        relevant_chunks = get_relevant_chunks(
-            prompt,
-            current_document["chunks"]
-        )
+        try:
 
-        document_context = "\n\n".join(relevant_chunks)
+            with st.spinner("Searching document..."):
 
-        ai_prompt = f"""
+                search_results = semantic_search(
+                    prompt,
+                    current_document["chunks"],
+                    current_document["embeddings"],
+                    top_k=3
+                )
+
+            if search_results:
+
+                document_context = "\n\n".join(
+                    result["text"]
+                    for result in search_results
+                )
+
+                ai_prompt = f"""
 You are Anatrix-AI, an intelligent document assistant.
 
-Answer the user's question using the following document context.
+Answer the user's question using the supplied document context.
 
 DOCUMENT:
 {current_document['filename']}
@@ -491,15 +548,36 @@ DOCUMENT CONTEXT:
 USER QUESTION:
 {prompt}
 
-Instructions:
+INSTRUCTIONS:
 - Prioritize information from the document.
-- Do not invent facts that are not supported by the context.
-- If the answer is not available in the provided context,
+- Do not invent unsupported facts.
+- If the answer is not available in the supplied context,
   clearly tell the user.
 - Explain the answer clearly and accurately.
 """
 
-    # Stream AI response
+            else:
+
+                ai_prompt = f"""
+The user has uploaded a document, but no relevant passages
+were retrieved for this question.
+
+Question: {prompt}
+
+Tell the user that you could not find relevant information
+in the retrieved document context. Do not invent an answer.
+"""
+
+        except Exception as error:
+
+            st.error(f"Document retrieval error: {error}")
+
+            ai_prompt = prompt
+
+    # ----------------------------------------------
+    # GROQ AI RESPONSE STREAMING
+    # ----------------------------------------------
+
     with st.chat_message("assistant"):
 
         try:
@@ -515,12 +593,15 @@ Instructions:
 
             # Save completed response
             if response:
+
                 add_message(
                     active_chat_id,
                     "assistant",
                     response
                 )
+
             else:
+
                 st.warning(
                     "Anatrix-AI returned an empty response."
                 )
@@ -532,28 +613,13 @@ Instructions:
             )
 
 
-            # Save completed response
-            if response:
-                add_message(
-                    active_chat_id,
-                    "assistant",
-                    response
-                )
-            else:
-                st.warning("Anatrix-AI returned an empty response.")
-
-        except Exception as error:
-
-            st.error(
-                f"Anatrix-AI encountered an error: {error}"
-            )
-
-
-
+# ==================================================
+# FOOTER
+# ==================================================
 
 st.markdown(
     '<div class="footer">'
-    'Anatrix-AI • Python • Streamlit • Groq • SQLite'
+    'Anatrix-AI • Python • Streamlit • Groq • SQLite • Semantic RAG'
     '</div>',
     unsafe_allow_html=True
 )
