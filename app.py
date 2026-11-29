@@ -549,7 +549,7 @@ Instructions:
             )
 
 
-# ================ FOOTER ================
+
 
 st.markdown(
     '<div class="footer">'
